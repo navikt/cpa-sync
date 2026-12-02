@@ -20,18 +20,22 @@ class CpaSyncService(private val cpaRepoClient: HttpClient, private val nfsConne
 
     suspend fun sync() {
         return runCatching {
-            val dbCpaMap = cpaRepoClient.getCPATimestamps()
-            log.info("Found ${dbCpaMap.size} CPAs in CPA Repo.")
-            val nfsCpaMap = getNfsCpaMap()
-            log.info("Found ${nfsCpaMap.size} CPAs in NFS cpaMap.")
-            if (nfsCpaMap.isNotEmpty()) {
-                val upserted = upsertFreshCpa(nfsCpaMap, dbCpaMap)
-                log.info("Upserted $upserted new/modified CPAs.")
-                val deleted = deleteStaleCpa(nfsCpaMap.keys, dbCpaMap)
-                log.info("Deleted $deleted stale CPAs.")
-                log.info("Summary: Found ${nfsCpaMap.size} CPAs. Upserted $upserted CPAs and deleted $deleted stale CPAs.")
-            } else {
-                log.warn("No CPAs found in NFS. This is odd.")
+            nfsConnector.use {
+                val dbCpaMap = cpaRepoClient.getCPATimestamps()
+                log.info("Found ${dbCpaMap.size} CPAs in CPA Repo.")
+                val nfsCpaMap = getNfsCpaMap()
+                log.info("Found ${nfsCpaMap.size} CPAs in NFS cpaMap.")
+                if (nfsCpaMap.isNotEmpty()) {
+                    val overwritten = overwriteOlderNfsCpa(nfsCpaMap, dbCpaMap)
+                    log.info("Overwrote $overwritten CPAs on NFS with newer CPA Repo versions.")
+                    val upserted = upsertFreshCpa(nfsCpaMap, dbCpaMap)
+                    log.info("Upserted $upserted new/modified CPAs.")
+                    val deleted = deleteStaleCpa(nfsCpaMap.keys, dbCpaMap)
+                    log.info("Deleted $deleted stale CPAs.")
+                    log.info("Summary: Found ${nfsCpaMap.size} CPAs. Overwrote $overwritten CPAs on NFS, upserted $upserted CPAs and deleted $deleted stale CPAs.")
+                } else {
+                    log.warn("No CPAs found in NFS. This is odd.")
+                }
             }
         }.onFailure {
             logFailure(it)
@@ -39,24 +43,23 @@ class CpaSyncService(private val cpaRepoClient: HttpClient, private val nfsConne
     }
 
     internal fun getNfsCpaMap(): Map<String, NfsCpa> {
-        nfsConnector.use { connector ->
-            val xmlFiles = connector.folder().filter { entry -> isXmlFileEntry(entry) }
-            log.info("Found ${xmlFiles.size} CPA files on NFS. Starting to read them.")
-            var processed = 0
+        val connector = nfsConnector
+        val xmlFiles = connector.folder().filter { entry -> isXmlFileEntry(entry) }
+        log.info("Found ${xmlFiles.size} CPA files on NFS. Starting to read them.")
+        var processed = 0
 
-            return xmlFiles.fold(mutableMapOf()) { accumulator, nfsCpaFile ->
-                val nfsCpa = getNfsCpa(connector, nfsCpaFile)
-                processed++
-                if (processed % NFS_PROGRESS_LOG_INTERVAL == 0 || processed == xmlFiles.size) {
-                    log.info("Read $processed of ${xmlFiles.size} CPA files from NFS.")
-                }
-                if (nfsCpa == null) return@fold accumulator
-
-                val existingEntry = accumulator.put(nfsCpa.id, nfsCpa)
-                require(existingEntry == null) { "NFS contains duplicate CPA IDs. Aborting sync." }
-
-                accumulator
+        return xmlFiles.fold(mutableMapOf()) { accumulator, nfsCpaFile ->
+            val nfsCpa = getNfsCpa(connector, nfsCpaFile)
+            processed++
+            if (processed % NFS_PROGRESS_LOG_INTERVAL == 0 || processed == xmlFiles.size) {
+                log.info("Read $processed of ${xmlFiles.size} CPA files from NFS.")
             }
+            if (nfsCpa == null) return@fold accumulator
+
+            val existingEntry = accumulator.put(nfsCpa.id, nfsCpa)
+            require(existingEntry == null) { "NFS contains duplicate CPA IDs. Aborting sync." }
+
+            accumulator
         }
     }
 
@@ -80,7 +83,7 @@ class CpaSyncService(private val cpaRepoClient: HttpClient, private val nfsConne
 
         val zippedCpaContent = zipCpaContent(cpaContent)
 
-        return NfsCpa(cpaId, timestamp, zippedCpaContent)
+        return NfsCpa(cpaId, timestamp, zippedCpaContent, nfsCpaFile.filename)
     }
 
     private fun fetchNfsCpaContent(nfsConnector: NFSConnector, nfsCpaFile: ChannelSftp.LsEntry): String {
@@ -104,6 +107,28 @@ class CpaSyncService(private val cpaRepoClient: HttpClient, private val nfsConne
             .bufferedWriter(StandardCharsets.UTF_8)
             .use { it.write(cpaContent) }
         return byteStream.toByteArray()
+    }
+
+    private suspend fun overwriteOlderNfsCpa(nfsCpaMap: Map<String, NfsCpa>, dbCpaMap: Map<String, String>): Int {
+        var overwritten = 0
+        nfsCpaMap.forEach { (cpaId, nfsCpa) ->
+            val dbTimestamp = dbCpaMap[cpaId] ?: return@forEach
+            val dbInstant = Instant.parse(dbTimestamp)
+            if (dbInstant > Instant.parse(nfsCpa.timestamp)) {
+                val epochSeconds = Math.toIntExact(dbInstant.epochSecond)
+                val content = cpaRepoClient.getCPAFromCPARepo(cpaId)
+                require(getCpaIdFromCpaContent(content) == cpaId) {
+                    "CPA Repo returned content with an unexpected CPA ID for $cpaId. Aborting sync."
+                }
+                content.byteInputStream(StandardCharsets.UTF_8).use {
+                    nfsConnector.save(nfsCpa.filename, it)
+                }
+                nfsConnector.setLastModified(nfsCpa.filename, epochSeconds)
+                log.info(Markers.append("cpaId", cpaId), "Overwrote CPA on NFS: ${nfsCpa.filename} - $dbTimestamp")
+                overwritten++
+            }
+        }
+        return overwritten
     }
 
     private suspend fun upsertFreshCpa(nfsCpaMap: Map<String, NfsCpa>, dbCpaMap: Map<String, String>): Int {
