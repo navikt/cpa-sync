@@ -15,6 +15,7 @@ import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.spyk
 import io.mockk.verify
+import io.mockk.verifyOrder
 import kotlinx.coroutines.runBlocking
 import no.nav.emottak.cpa.nfs.NFSConnector
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -179,21 +180,104 @@ class CpaSyncServiceTest {
 
         coVerify(exactly = 0) { mockCpaRepoClient.putCPAinCPARepo(any(), any()) }
         coVerify(exactly = 0) { mockCpaRepoClient.deleteCPAinCPARepo(any()) }
+        coVerify(exactly = 0) { mockCpaRepoClient.getCPAFromCPARepo(any()) }
+        verify(exactly = 0) { mockNfs.save(any(), any()) }
     }
 
     @Test
-    fun `sync should ignore entries when db timestamp is newer`() = runBlocking {
+    fun `sync should overwrite existing filename when db timestamp is newer`() = runBlocking {
         val nfsCpa = mapOf("nav:qass:12345" to "2024-01-01T00:00:00Z")
         val dbCpa = mapOf("nav:qass:12345" to "2025-01-01T00:00:00Z")
 
-        val mockNfs = mockNfsFromMap(nfsCpa)
+        val filename = "existing-cpa.xml"
+        val mockNfs = mockNfsFromEntries(listOf(mockLsEntry(filename, nfsCpa.getValue("nav:qass:12345"))), nfsCpa.keys.toList())
         mockCpaRepoFromMap(dbCpa)
+        val updatedContent = simulateFileContent("nav:qass:12345").replace("CPA content removed", "Updated CPA content")
+        coEvery { mockCpaRepoClient.getCPAFromCPARepo("nav:qass:12345") } returns updatedContent
+        var savedContent: String? = null
+        every { mockNfs.save(filename, any()) } answers {
+            savedContent = secondArg<java.io.InputStream>().readAllBytes().toString(Charsets.UTF_8)
+        }
+        every { mockNfs.setLastModified(filename, any()) } just Runs
 
         val cpaSyncService = CpaSyncService(mockCpaRepoClient, mockNfs)
         cpaSyncService.sync()
 
+        assertEquals(updatedContent, savedContent)
+        verifyOrder {
+            mockNfs.save(filename, any())
+            mockNfs.setLastModified(filename, Instant.parse(dbCpa.getValue("nav:qass:12345")).epochSecond.toInt())
+            mockNfs.close()
+        }
+        coVerify(exactly = 1) { mockCpaRepoClient.getCPAFromCPARepo("nav:qass:12345") }
         coVerify(exactly = 0) { mockCpaRepoClient.putCPAinCPARepo(any(), any()) }
         coVerify(exactly = 0) { mockCpaRepoClient.deleteCPAinCPARepo(any()) }
+    }
+
+    @Test
+    fun `sync should not overwrite disk when CPA download fails`() = runBlocking {
+        val mockNfs = mockNfsFromMap(mapOf("nav:qass:12345" to "2024-01-01T00:00:00Z"))
+        mockCpaRepoFromMap(mapOf("nav:qass:12345" to "2025-01-01T00:00:00Z"))
+        val failure = IllegalStateException("CPA download failed")
+        coEvery { mockCpaRepoClient.getCPAFromCPARepo("nav:qass:12345") } throws failure
+
+        assertEquals(
+            failure,
+            assertFailsWith<IllegalStateException> {
+                CpaSyncService(mockCpaRepoClient, mockNfs).sync()
+            }
+        )
+
+        verify(exactly = 0) { mockNfs.save(any(), any()) }
+        verify(exactly = 0) { mockNfs.setLastModified(any(), any()) }
+        verify(exactly = 1) { mockNfs.close() }
+        coVerify(exactly = 0) { mockCpaRepoClient.deleteCPAinCPARepo(any()) }
+    }
+
+    @Test
+    fun `sync should reject downloaded content for a different CPA`() = runBlocking {
+        val mockNfs = mockNfsFromMap(mapOf("nav:qass:12345" to "2024-01-01T00:00:00Z"))
+        mockCpaRepoFromMap(mapOf("nav:qass:12345" to "2025-01-01T00:00:00Z"))
+        coEvery { mockCpaRepoClient.getCPAFromCPARepo("nav:qass:12345") } returns simulateFileContent("nav:qass:67890")
+
+        assertFailsWith<IllegalArgumentException> {
+            CpaSyncService(mockCpaRepoClient, mockNfs).sync()
+        }
+
+        verify(exactly = 0) { mockNfs.save(any(), any()) }
+        verify(exactly = 1) { mockNfs.close() }
+    }
+
+    @Test
+    fun `multiple syncs should download newer CPA only once`() = runBlocking {
+        val cpaId = "nav:qass:12345"
+        val filename = createFilename(cpaId)
+        val dbTimestamp = "2025-01-01T00:00:00Z"
+        var diskTimestamp = "2024-01-01T00:00:00Z"
+        var diskContent = simulateFileContent(cpaId)
+        val updatedContent = diskContent.replace("CPA content removed", "Updated CPA content")
+        val mockNfs = mockk<NFSConnector> {
+            every { folder() } answers { Vector(listOf(mockLsEntry(filename, diskTimestamp))) }
+            every { file(filename) } answers { diskContent.byteInputStream() }
+            every { save(filename, any()) } answers {
+                diskContent = secondArg<java.io.InputStream>().readAllBytes().toString(Charsets.UTF_8)
+            }
+            every { setLastModified(filename, any()) } answers {
+                diskTimestamp = Instant.ofEpochSecond(secondArg<Int>().toLong()).toString()
+            }
+            every { close() } just Runs
+        }
+        mockCpaRepoFromMap(mapOf(cpaId to dbTimestamp))
+        coEvery { mockCpaRepoClient.getCPAFromCPARepo(cpaId) } returns updatedContent
+        val service = CpaSyncService(mockCpaRepoClient, mockNfs)
+
+        service.sync()
+        service.sync()
+
+        assertEquals(updatedContent, diskContent)
+        coVerify(exactly = 1) { mockCpaRepoClient.getCPAFromCPARepo(cpaId) }
+        coVerify(exactly = 0) { mockCpaRepoClient.putCPAinCPARepo(any(), any()) }
+        verify(exactly = 1) { mockNfs.save(filename, any()) }
     }
 
     @Test
@@ -208,6 +292,8 @@ class CpaSyncServiceTest {
         cpaSyncService.sync()
 
         coVerify(exactly = 1) { mockCpaRepoClient.putCPAinCPARepo(any(), any()) }
+        coVerify(exactly = 0) { mockCpaRepoClient.getCPAFromCPARepo(any()) }
+        verify(exactly = 0) { mockNfs.save(any(), any()) }
     }
 
     @Test
