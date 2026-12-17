@@ -9,6 +9,7 @@ import io.ktor.client.plugins.auth.Auth
 import io.ktor.client.plugins.auth.providers.BearerTokens
 import io.ktor.client.plugins.auth.providers.bearer
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -121,6 +122,11 @@ suspend fun HttpClient.getCPATimestamps() =
     Json.decodeFromString<Map<String, String>>(
         this.get(URL_CPA_REPO_TIMESTAMPS).bodyAsText()
     )
+
+suspend fun HttpClient.getCPAFromCPARepo(cpaId: String): String =
+    this.get("$URL_CPA_REPO_BASE/cpa/$cpaId") {
+        expectSuccess = true
+    }.bodyAsText()
 
 suspend fun HttpClient.putCPAinCPARepo(cpaFile: String, lastModified: String) =
     this.post(URL_CPA_REPO_PUT) {
