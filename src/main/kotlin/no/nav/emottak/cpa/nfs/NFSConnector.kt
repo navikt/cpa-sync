@@ -53,6 +53,10 @@ class NFSConnector(
         bytes.close()
     }
 
+    fun setLastModified(filename: String, epochSeconds: Int) {
+        sftpChannel.setMtime(outboundCpa + "/" + filename, epochSeconds)
+    }
+
     fun rename(from: String, to: String) {
         // Assume we just overwrite (and are allowed to) if tofile already exists
         sftpChannel.rename(outboundCpa + "/" + from, outboundCpa + "/" + to)
